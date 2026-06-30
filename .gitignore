@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Capture output (created at runtime)
+captures/
+*.bin
+capture-*.log
+
+# Local environment / secrets
+.env
+*.local.env
+
+# Test cache
+.pytest_cache/
+
+# Editor / OS cruft
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

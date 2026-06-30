@@ -1,0 +1,27 @@
+[Unit]
+Description=dns-tunnel split-horizon DNS server (DNS tunnelling lab)
+Documentation=https://github.com/your-org/dns-tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/dns-tunnel.env
+ExecStart=/opt/dns-tunnel/venv/bin/python /opt/dns-tunnel/dns_server.py
+Restart=on-failure
+RestartSec=2
+
+# Run unprivileged, but still allow binding port 53.
+User=dnstunnel
+Group=dnstunnel
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Creates /var/lib/dns-tunnel (owned by the service user) and adds it to the
+# writable set. Keep CAPTURE_DIR (in dns-tunnel.env) inside this path.
+StateDirectory=dns-tunnel
+
+[Install]
+WantedBy=multi-user.target

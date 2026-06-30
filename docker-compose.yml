@@ -1,0 +1,28 @@
+services:
+  dns-tunnel:
+    build: .
+    image: dns-tunnel:latest
+    container_name: dns-tunnel
+    restart: unless-stopped
+    # Host port 53 -> container 53. Ensure nothing else on the host already
+    # holds port 53 (systemd-resolved, dnsmasq); see the README if it does.
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+    environment:
+      TUNNEL_DOMAIN: tunnel.example
+      ANSWER_IP: 10.0.0.53
+      ANSWER_TXT: dns-tunnel-test
+      UPSTREAM_DNS: 1.1.1.1
+      UPSTREAM_PORT: "53"
+      UPSTREAM_TIMEOUT: "5"
+      LISTEN_ADDR: 0.0.0.0
+      LISTEN_PORT: "53"
+      CAPTURE_DIR: /captures
+      CAPTURE_START: start
+      CAPTURE_END: end
+      CAPTURE_DECODE: "1"
+      CAPTURE_DEBOUNCE: "2"
+    # Persist captures on the host so they survive container recreation.
+    volumes:
+      - ./captures:/captures
