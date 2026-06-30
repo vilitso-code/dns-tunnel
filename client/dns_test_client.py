@@ -46,6 +46,36 @@ Bracketed capture (--bracket):
        ...run your other tunnelling tool...
        python dns_test_client.py --server 10.0.0.53 end.tunnel.example A
 
+Large payloads (UDP):
+
+  The client always sends chunks sequentially -- one query, wait for the
+  response, then the next -- so at most one packet is ever in the server's
+  receive queue at once. UDP drops are therefore rare in a direct single-client
+  run, but can occur under multi-client load or on lossy paths.
+
+  When a chunk query fails (any exception) it is retried up to --retries times
+  (default 2) with linear back-off before being reported as lost. The server
+  detects gaps in the sequence numbers on close and writes a
+  "reassembly aborted: N chunk(s) missing" line to the .log instead of
+  producing a corrupted .bin -- check the .log first if no .bin appears.
+
+  Note: --delay does NOT reduce buffer pressure in sequential mode. It throttles
+  overall throughput and gives the server longer gaps between packets, but has
+  no effect on how many packets sit in the kernel queue at any instant.
+
+  Two reliable alternatives for large or lossy payloads:
+
+    --tcp         switch transport to TCP (ordered, reliable, no drops):
+       python dns_test_client.py --server 10.0.0.53 --tunnel \
+           --domain tunnel.example --file big.bin --bracket --tcp
+
+    --delay N     pace queries to stay within server throughput (e.g. 0.005 s):
+       python dns_test_client.py --server 10.0.0.53 --tunnel \
+           --domain tunnel.example --file big.bin --bracket --delay 0.005
+
+  A warning is printed automatically when chunk count exceeds 2 000 over UDP
+  without --delay.
+
 Lab use only -- point it at your own test server.
 """
 
@@ -266,13 +296,34 @@ def b32_labels(data, label_len):
     return [enc[i:i + label_len] for i in range(0, len(enc), label_len)]
 
 
+def _send_chunk(server, port, name, qtype_name, tcp, timeout, delay, verbose, retries):
+    """Send one chunk query, retrying on failure with linear back-off.
+
+    Returns (result, attempts_used). Raises the last exception when all
+    retries are exhausted.
+    """
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return query(server, port, name, qtype_name, tcp, timeout, verbose), attempt
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(max(0.1, delay) * (attempt + 1))
+    raise last_exc
+
+
 def tunnel_send(server, port, domain, data, qtype_name, label_len,
                 tcp, timeout, delay, verbose, bracket=False,
-                start_label="start", end_label="end", settle=0.3):
+                start_label="start", end_label="end", settle=0.3,
+                retries=2):
     domain = domain.rstrip(".")
     labels = b32_labels(data, label_len)
     print("Tunnelling %d bytes -> %d chunk(s) under .%s as %s queries\n"
           % (len(data), len(labels), domain, qtype_name))
+    if not tcp and not delay and len(labels) > 2000:
+        print("  [!] Large payload over UDP (%d chunks) with no --delay. "
+              "Consider --tcp for reliable delivery.\n" % len(labels))
 
     if bracket:
         marker = "%s.%s" % (start_label, domain)
@@ -290,15 +341,17 @@ def tunnel_send(server, port, domain, data, qtype_name, label_len,
                   "reduce --label-len" % (seq, len(name)))
             continue
         try:
-            result = query(server, port, name, qtype_name, tcp, timeout, verbose)
+            result, attempts = _send_chunk(
+                server, port, name, qtype_name, tcp, timeout, delay, verbose, retries)
             ok += 1
             tag = result["rcode_name"]
             ans = result["answers"][0][3] if result["answers"] else ""
-            print("  [%3d/%d] %-55s %s %s" % (seq + 1, len(labels),
-                                              chunk[:40] + ("…" if len(chunk) > 40 else ""),
-                                              tag, ans))
+            note = (" [retried %dx]" % attempts) if attempts else ""
+            label = chunk[:40] + ("…" if len(chunk) > 40 else "")
+            print("  [%3d/%d] %-55s %s %s%s" % (seq + 1, len(labels), label, tag, ans, note))
         except Exception as exc:
-            print("  [%3d/%d] ERROR: %s" % (seq + 1, len(labels), exc))
+            print("  [%3d/%d] FAILED after %d attempt(s): %s"
+                  % (seq + 1, len(labels), retries + 1, exc))
         if delay:
             time.sleep(delay)
 
@@ -389,6 +442,11 @@ Lab use only -- point it at a DNS server you own and are authorised to test.
                      help="max base32 chars per label, 1-63 (default: 60)")
     tun.add_argument("--delay", type=float, default=0.0,
                      help="seconds to wait between chunk queries (default: 0)")
+    tun.add_argument("--retries", type=int, default=2,
+                     help="times to retry a failed chunk before giving up "
+                          "(default: 2); failed chunks are retried with "
+                          "linear back-off so transient drops don't abort "
+                          "a long capture")
 
     cap = p.add_argument_group(
         "bracketed capture",
@@ -432,7 +490,7 @@ Lab use only -- point it at a DNS server you own and are authorised to test.
                         qtype_name, args.label_len, args.tcp, args.timeout,
                         args.delay, args.verbose, bracket=args.bracket,
                         start_label=args.start_label, end_label=args.end_label,
-                        settle=args.settle)
+                        settle=args.settle, retries=args.retries)
         else:
             if not args.name:
                 p.error("provide a name to query, or use --tunnel")

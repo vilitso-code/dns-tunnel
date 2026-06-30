@@ -23,7 +23,12 @@ Windows, Linux and macOS.
   `end.<domain>` queries; the server writes a per-session log and reassembles
   the base32 payload back into the original bytes.
 - **Robust under UDP** — retransmitted markers are de-duplicated; an unwritable
-  capture directory disables capture with a warning instead of crashing.
+  capture directory disables capture with a warning instead of crashing; missing
+  chunks from packet loss are detected and reported before reassembly is
+  attempted.
+- **Large-payload support** — configurable UDP receive buffer (`--udp-buffer`,
+  default 4 MiB); client retries failed chunks automatically (`--retries`,
+  default 2); warns when a large run goes over UDP without a delay.
 - **Raw DNS client** — pure Python standard library: no `dig`, no `nslookup`,
   no resolver DLL. Single-query and tunnel modes, UDP and TCP, hex dumps.
 - **Easy deploy** — hardened systemd unit + installer for a Proxmox LXC/VM, or
@@ -136,6 +141,7 @@ work; run `python server/dns_server.py --help`).
 | `CAPTURE_END`      | `end`            | left-most label that closes a capture |
 | `CAPTURE_DECODE`   | `1`              | reassemble/base32-decode captured chunks |
 | `CAPTURE_DEBOUNCE` | `2`              | ignore repeat markers within N seconds |
+| `UDP_BUFFER`       | `4194304`        | UDP socket receive buffer in bytes (4 MiB); raise if chunks are dropped under multi-client load — see [Large payload captures](#large-payload-captures) |
 
 ### Choosing a domain
 
@@ -200,6 +206,56 @@ python client/dns_test_client.py --server 10.0.0.53 start.tunnel.example A
 python client/dns_test_client.py --server 10.0.0.53 end.tunnel.example A
 ```
 
+### Large payload captures
+
+For payloads above a few hundred KB (thousands of chunks) there are two
+reliable transport options:
+
+```bash
+# TCP — ordered, reliable, no drops; recommended for large payloads
+python client/dns_test_client.py --server 10.0.0.53 --tunnel \
+    --domain tunnel.example --file big.bin --bracket --tcp
+
+# UDP with pacing — add a small inter-query delay to stay within server throughput
+python client/dns_test_client.py --server 10.0.0.53 --tunnel \
+    --domain tunnel.example --file big.bin --bracket --delay 0.005
+```
+
+The client warns automatically when a run exceeds 2 000 chunks over UDP without
+`--delay`. Failed chunks are retried up to `--retries` times (default 2) with
+linear back-off before being counted as lost.
+
+**How the UDP receive buffer works.** The OS kernel maintains a FIFO queue of
+received UDP packets. When that queue is full it **drops new arrivals** (it
+never evicts old ones). The buffer is *not* a limit on total transfer size — it
+is only a limit on how many bytes can be in transit at one moment. For a
+single-client sequential run (send, wait for response, send next) at most one
+packet is ever queued, so the buffer size does not affect correctness. Buffer
+pressure only builds under concurrent clients or parallel sends.
+
+`--delay` does **not** reduce buffer pressure in sequential mode. It throttles
+overall throughput and gives the server longer gaps between packets, but has no
+effect on how many packets sit in the kernel queue at any instant.
+
+If you are running multiple simultaneous clients and see the server log
+`reassembly aborted: N chunk(s) missing`, raise the buffer:
+
+```bash
+# Raise the kernel ceiling first (Linux), then set the application buffer
+sysctl -w net.core.rmem_max=16777216
+# Then restart the server with a larger buffer
+TUNNEL_DNS_ARGS="--udp-buffer 16777216" systemctl restart dns-tunnel
+# or via the env file:
+echo "UDP_BUFFER=16777216" >> /etc/dns-tunnel.env && systemctl restart dns-tunnel
+```
+
+The server logs the actual buffer size granted by the kernel at startup:
+```
+INFO  UDP recv buffer: 8388608 bytes (was 212992, requested 4194304)
+```
+(Linux doubles the requested value internally; the logged figure is what the
+kernel actually allocated.)
+
 ### Where captures go and how to retrieve them
 
 - **systemd:** `/var/lib/dns-tunnel/captures/` on the container/host filesystem.
@@ -241,6 +297,13 @@ tcpdump -i any -n -l port 53
   rather than crashing; fix the path/permissions and restart.
 - **No capture files.** Captures exist only between a `start` and `end` marker.
   Run a `--bracket` test (or send the markers manually) to create the first one.
+- **`.log` exists but no `.bin` / "reassembly aborted: N chunk(s) missing".**
+  The server detected gaps in the chunk sequence numbers — some UDP packets were
+  dropped before they could be processed. Open the `.log` to see which chunks
+  are missing. Fix: use `--tcp` for reliable delivery, or add `--delay 0.005`
+  to rate-limit the client. The client retries each failed chunk up to
+  `--retries` times (default 2) but can only retry chunks that the network
+  reports as failed — silently dropped UDP packets are invisible to it.
 - **Port 53 already in use.** Another resolver (`systemd-resolved`, `dnsmasq`)
   holds it. Free it or choose another `LISTEN_PORT`.
 

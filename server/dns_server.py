@@ -17,6 +17,9 @@ Behaviour:
     it. On close, base32 data labels are reassembled back into the original
     bytes. Markers are single labels inside the zone, e.g.
     start.tunnel.example / end.tunnel.example
+    If chunk sequence numbers have gaps (UDP packet loss), reassembly is aborted
+    and a diagnostic line is written to the .log instead of producing a .bin.
+    Use the client's --tcp flag or --delay for large payloads over UDP.
 
 Configuration is via CLI flags or environment variables (flags win).
 
@@ -32,6 +35,17 @@ Configuration is via CLI flags or environment variables (flags win).
     CAPTURE_START     start-marker label               (default start)
     CAPTURE_END       end-marker label                 (default end)
     CAPTURE_DECODE    reassemble base32 payload 1/0    (default 1)
+    CAPTURE_DEBOUNCE  ignore repeat markers within N s (default 2)
+    UDP_BUFFER        SO_RCVBUF for the UDP socket, bytes (default 4194304)
+                      The OS kernel maintains a FIFO receive queue of this size.
+                      New arrivals are tail-dropped when it is full; existing
+                      packets are never evicted. This is NOT a limit on total
+                      transfer size -- only on bytes in transit at one instant.
+                      For single-client sequential sends (one query, wait for
+                      response, next query) the queue never holds more than one
+                      packet, so this value has no effect on correctness.
+                      Raise it (and net.core.rmem_max on Linux) only when
+                      running multiple concurrent clients or parallel senders.
 
 Requires: dnslib  (pip install dnslib)
 """
@@ -40,6 +54,7 @@ import argparse
 import base64
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -117,7 +132,15 @@ class CaptureManager:
     def _reassemble(self):
         if not (self.decode and self.chunks):
             return
-        ordered = "".join(self.chunks[k] for k in sorted(self.chunks))
+        keys = sorted(self.chunks)
+        expected = list(range(keys[-1] + 1))
+        missing = [k for k in expected if k not in self.chunks]
+        if missing:
+            self._write("# reassembly aborted: %d/%d chunk(s) missing (first: %d, last: %d)"
+                        % (len(missing), len(expected), missing[0], missing[-1]))
+            self._write("# tip: use --tcp or --delay to avoid UDP packet loss on large payloads")
+            return
+        ordered = "".join(self.chunks[k] for k in keys)
         pad = "=" * ((8 - len(ordered) % 8) % 8)
         try:
             data = base64.b32decode(ordered.upper() + pad)
@@ -306,6 +329,11 @@ def build_args():
                    default=float(_env("CAPTURE_DEBOUNCE", "2")),
                    help="ignore repeat start/end markers within N seconds "
                         "(absorbs UDP retransmits; default 2)")
+    p.add_argument("--udp-buffer", type=int,
+                   default=int(_env("UDP_BUFFER", str(4 * 1024 * 1024))),
+                   help="UDP socket receive buffer size in bytes "
+                        "(default 4 MiB); raise this or net.core.rmem_max "
+                        "if chunks are dropped under high-rate captures")
     return p.parse_args()
 
 
@@ -347,6 +375,18 @@ def main():
 
     udp = DNSServer(resolver, port=args.port, address=args.listen, tcp=False)
     tcp = DNSServer(resolver, port=args.port, address=args.listen, tcp=True)
+
+    before = udp.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    try:
+        udp.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, args.udp_buffer)
+    except OSError as exc:
+        log.warning("could not set UDP recv buffer to %d bytes: %s "
+                    "(try raising net.core.rmem_max or running as root)",
+                    args.udp_buffer, exc)
+    after = udp.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    log.info("UDP recv buffer: %d bytes (was %d, requested %d%s)",
+             after, before, args.udp_buffer,
+             "" if after >= args.udp_buffer else " -- kernel capped it")
 
     udp_started = False
     try:
