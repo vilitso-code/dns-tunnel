@@ -347,8 +347,7 @@ def tunnel_send(server, port, domain, data, qtype_name, label_len,
             tag = result["rcode_name"]
             ans = result["answers"][0][3] if result["answers"] else ""
             note = (" [retried %dx]" % attempts) if attempts else ""
-            label = chunk[:40] + ("…" if len(chunk) > 40 else "")
-            print("  [%3d/%d] %-55s %s %s%s" % (seq + 1, len(labels), label, tag, ans, note))
+            print("  [%3d/%d] %s %s %s%s" % (seq + 1, len(labels), name, tag, ans, note))
         except Exception as exc:
             print("  [%3d/%d] FAILED after %d attempt(s): %s"
                   % (seq + 1, len(labels), retries + 1, exc))
